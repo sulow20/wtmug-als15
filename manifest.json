@@ -1,7 +1,8 @@
+
 {
   "name": "Motion Ping Pong",
   "short_name": "Ping Pong",
-  "description": "Sensör kontrollü P2P masa tenisi oyunu",
+  "description": "Jiroskop ve ivmeölçer kontrollü P2P masa tenisi",
   "start_url": "./index.html",
   "scope": "./",
   "display": "standalone",
