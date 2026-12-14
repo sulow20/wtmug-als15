@@ -1,0 +1,663 @@
+
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<meta name="theme-color" content="#071426">
+<meta name="description" content="Sensör kontrollü, P2P bağlantılı masa tenisi oyunu">
+<link rel="manifest" href="manifest.json">
+<title>Motion Ping Pong</title>
+
+<style>
+*{box-sizing:border-box}
+body{
+ margin:0;background:#071426;color:white;
+ font-family:Arial,sans-serif;text-align:center;
+ overflow-x:hidden;touch-action:pan-y
+}
+header{padding:15px;background:#10243c}
+h1{margin:4px;color:#36e6b1}
+button{
+ border:0;border-radius:10px;padding:13px 19px;
+ margin:5px;background:#20c997;color:#061a23;
+ font-weight:bold;font-size:15px;cursor:pointer
+}
+button.secondary{background:#29435d;color:white}
+button:disabled{opacity:.5}
+input,textarea{
+ background:#10243c;color:white;border:1px solid #47627d;
+ border-radius:8px;padding:12px;width:90%;max-width:550px;
+ margin:6px
+}
+textarea{height:100px;resize:vertical}
+.panel{
+ background:#10243c;padding:15px;margin:12px auto;
+ border-radius:14px;max-width:700px
+}
+.hidden{display:none!important}
+#game{width:100%;height:min(65vh,550px);display:block;
+ background:#081b30;touch-action:none}
+#score{font-size:27px;color:#36e6b1;font-weight:bold}
+#status{color:#ffda79;min-height:25px;padding:8px}
+#telemetry{font-size:12px;color:#9eb5ca;padding:10px}
+#connection{font-size:12px;color:#36e6b1}
+#setup{padding:10px}
+</style>
+</head>
+
+<body>
+<header>
+<h1>🏓 MOTION PING PONG</h1>
+<div id="connection">Bağlantı bekleniyor</div>
+</header>
+
+<div id="setup">
+ <div class="panel">
+  <h2>Oyun Modu</h2>
+  <button onclick="startBot()">🤖 Tek Oyunculu</button>
+  <button onclick="showP2P()">📱 İki Oyunculu P2P</button>
+ </div>
+
+ <div id="p2p" class="panel hidden">
+  <h3>P2P Bağlantısı</h3>
+  <p>Oda kuran oyuncu:</p>
+  <button onclick="createRoom()">Oda Kur</button>
+  <p>Oda teklifini diğer oyuncuya gönder:</p>
+  <textarea id="offerOut" placeholder="Oda teklifi burada oluşacak"></textarea>
+  <button onclick="copyText('offerOut')">Teklifi Kopyala</button>
+  <button class="secondary" onclick="setOffer()">Katılanın Yanıtını Uygula</button>
+
+  <hr>
+  <p>Odaya katılan oyuncu:</p>
+  <textarea id="offerIn" placeholder="Oda kurucusunun teklifini buraya yapıştır"></textarea>
+  <button onclick="joinRoom()">Odaya Katıl</button>
+  <p>Oluşturulan yanıtı oda kurana gönder:</p>
+  <textarea id="answerOut" placeholder="Yanıt burada oluşacak"></textarea>
+  <button onclick="copyText('answerOut')">Yanıtı Kopyala</button>
+ </div>
+</div>
+
+<div id="gameArea" class="hidden">
+ <div id="score">0 - 0</div>
+ <canvas id="game"></canvas>
+ <div id="status">Hazırlanıyor...</div>
+
+ <div class="panel">
+  <button onclick="calibrate()">🎯 Kalibrasyon</button>
+  <button onclick="requestSensors()">📱 Sensör İzni</button>
+  <button class="secondary" onclick="replay()">🔄 Tekrar Oyna</button>
+  <button class="secondary" onclick="exitGame()">Menü</button>
+  <div id="telemetry">
+   Eğim: 0 | Raket: 0 | İvme: 0
+  </div>
+ </div>
+
+ <p style="font-size:12px;color:#9eb5ca">
+ Telefonu yatay tut. Sağ ve sol hareket için telefonu eğ.
+ Vuruş için telefonun üst tarafını ileri doğru hızlıca it.
+ Masaüstünde fare veya dokunmatik kullan.
+ </p>
+</div>
+
+<script>
+"use strict";
+
+const canvas=document.getElementById("game");
+const ctx=canvas.getContext("2d");
+
+let mode="bot";
+let role="host";
+let running=false;
+let connected=false;
+let pc=null,dc=null;
+
+let W=800,H=500;
+let scoreA=0,scoreB=0;
+const TARGET=11;
+
+let paddle=0;
+let angle=0;
+let impulse=0;
+let baseline=0;
+let lastHit=0;
+let lastAcc=0;
+let swingReady=false;
+let mouseDown=false;
+
+let ball={
+ x:0,y:0,z:0,
+ vx:0,vy:0,vz:0,
+ active:false
+};
+
+let opponent=0;
+let botTimer=0;
+let animation=0;
+let lastFrame=0;
+let soundCtx=null;
+
+function resize(){
+ const r=canvas.getBoundingClientRect();
+ const d=Math.min(window.devicePixelRatio||1,2);
+ canvas.width=Math.round(r.width*d);
+ canvas.height=Math.round(r.height*d);
+ W=canvas.width;H=canvas.height;
+ draw();
+}
+window.addEventListener("resize",resize);
+
+function showP2P(){
+ document.getElementById("p2p").classList.remove("hidden");
+}
+
+function showGame(){
+ document.getElementById("setup").classList.add("hidden");
+ document.getElementById("gameArea").classList.remove("hidden");
+ resize();
+}
+
+function startBot(){
+ mode="bot";
+ role="host";
+ scoreA=0;scoreB=0;
+ showGame();
+ resetGame();
+ requestSensors();
+}
+
+function exitGame(){
+ running=false;
+ document.getElementById("gameArea").classList.add("hidden");
+ document.getElementById("setup").classList.remove("hidden");
+}
+
+function updateStatus(t){
+ document.getElementById("status").textContent=t;
+}
+
+function updateScore(){
+ document.getElementById("score").textContent=scoreA+" - "+scoreB;
+}
+
+function resetGame(){
+ scoreA=0;scoreB=0;
+ updateScore();
+ newBall(1);
+ running=true;
+ lastFrame=performance.now();
+ cancelAnimationFrame(animation);
+ animation=requestAnimationFrame(loop);
+ updateStatus("Maç başladı!");
+}
+
+function newBall(direction){
+ ball={
+  x:0,y:0,z:0,
+  vx:(Math.random()-.5)*.5,
+  vy:direction*.48,
+  vz:.14,
+  active:true
+ };
+}
+
+function calibrate(){
+ baseline=angle;
+ paddle=0;
+ updateStatus("Sensör kalibrasyonu tamamlandı.");
+}
+
+async function requestSensors(){
+ try{
+  if(typeof DeviceOrientationEvent!=="undefined" &&
+     typeof DeviceOrientationEvent.requestPermission==="function"){
+    const p=await DeviceOrientationEvent.requestPermission();
+    if(p!=="granted")throw Error("Sensör izni reddedildi");
+  }
+  if(typeof DeviceMotionEvent!=="undefined" &&
+     typeof DeviceMotionEvent.requestPermission==="function"){
+    const p=await DeviceMotionEvent.requestPermission();
+    if(p!=="granted")throw Error("Hareket izni reddedildi");
+  }
+
+  window.addEventListener("deviceorientation",orientationHandler);
+  window.addEventListener("devicemotion",motionHandler);
+  updateStatus("Sensörler aktif.");
+ }catch(e){
+  updateStatus("Sensör kullanılamıyor. Dokunmatik/fare kontrolü aktif.");
+ }
+}
+
+function orientationHandler(e){
+ if(e.gamma===null)return;
+ angle=e.gamma;
+ const relative=angle-baseline;
+ // Telefonun yatay konumuna göre sağ-sol hareket.
+ paddle=Math.max(-1,Math.min(1,relative/35));
+ updateTelemetry();
+}
+
+function motionHandler(e){
+ const a=e.acceleration;
+ if(!a)return;
+
+ // Yatay cihaz kullanımında ileri eksen cihaz modeline
+ // göre farklılık gösterebilir; aşağıdaki eksen ayarlanabilir.
+ const forward=-(a.y||0);
+ const now=performance.now();
+
+ if(Math.abs(forward)>8 && now-lastHit>450){
+  swing(forward);
+ }
+ impulse=forward;
+ updateTelemetry();
+}
+
+function updateTelemetry(){
+ document.getElementById("telemetry").textContent=
+ "Eğim: "+angle.toFixed(1)+
+ "° | Raket: "+paddle.toFixed(2)+
+ " | İvme: "+impulse.toFixed(1);
+}
+
+// Masaüstü ve dokunmatik kontrol
+function pointerControl(e){
+ const r=canvas.getBoundingClientRect();
+ const x=(e.clientX-r.left)/r.width;
+ paddle=Math.max(-1,Math.min(1,(x-.5)*2));
+}
+
+canvas.addEventListener("pointermove",e=>{
+ if(e.pointerType==="mouse" || e.buttons===1 || e.pointerType==="touch")
+ pointerControl(e);
+});
+
+canvas.addEventListener("pointerdown",e=>{
+ pointerControl(e);
+ mouseDown=true;
+ swing(12);
+});
+
+canvas.addEventListener("pointerup",()=>mouseDown=false);
+
+function swing(power){
+ if(!running || !ball.active)return;
+ const now=performance.now();
+ if(now-lastHit<400)return;
+ lastHit=now;
+
+ // Yalnızca oyuncunun ön vuruş penceresinde vuruş kabul edilir.
+ const inWindow=role==="host"?ball.y>.55:ball.y<-.55;
+ if(!inWindow)return;
+
+ if(Math.abs(ball.x-paddle)>.22){
+  updateStatus("Ters Taraf / Iska!");
+  point(role==="host"?"guest":"host");
+  sound("miss");
+  return;
+ }
+
+ if(power<8)return;
+
+ ball.vy=role==="host"?-Math.max(.5,power*.085):Math.max(.5,power*.085);
+ ball.vx=(paddle-ball.x)*.9;
+ ball.vz=.16+Math.min(power*.008,.4);
+
+ updateStatus("GÜZEL VURUŞ!");
+ sound("hit");
+ if(navigator.vibrate)navigator.vibrate(35);
+
+ send({
+  type:"hit",
+  x:ball.x,
+  vx:ball.vx,
+  vy:ball.vy,
+  vz:ball.vz,
+  power
+ });
+}
+
+function point(winner){
+ if(!running)return;
+ if(winner==="host")scoreA++;
+ else scoreB++;
+ updateScore();
+ sound("point");
+
+ if(scoreA>=TARGET || scoreB>=TARGET){
+  running=false;
+  updateStatus((scoreA>scoreB?"SEN KAZANDIN!":"RAKİP KAZANDI!")+
+  " Maç tamamlandı.");
+  send({type:"result",scoreA,scoreB});
+  return;
+ }
+ newBall(winner==="host"?-1:1);
+}
+
+function send(data){
+ if(dc && dc.readyState==="open"){
+  try{dc.send(JSON.stringify(data));}catch(e){}
+ }
+}
+
+function receive(data){
+ if(!data)return;
+ if(data.type==="hit"){
+  ball.x=-data.x;
+  ball.vx=-data.vx;
+  ball.vy=-data.vy;
+  ball.vz=data.vz;
+  ball.active=true;
+  sound("hit");
+ }
+ if(data.type==="state"){
+  // Rakip ekranında koordinat aynalama.
+  ball.x=-data.ball.x;
+  ball.y=-data.ball.y;
+  ball.z=data.ball.z;
+  ball.active=data.ball.active;
+  opponent=-data.paddle;
+  scoreA=data.scoreB;
+  scoreB=data.scoreA;
+  updateScore();
+ }
+ if(data.type==="result"){
+  scoreA=data.scoreB;
+  scoreB=data.scoreA;
+  running=false;
+  updateScore();
+  updateStatus("Maç sona erdi.");
+ }
+ if(data.type==="point"){
+  scoreA=data.scoreB;
+  scoreB=data.scoreA;
+  updateScore();
+ }
+}
+
+function physics(dt){
+ if(!ball.active)return;
+
+ const step=Math.min(dt,35)/16.67;
+ ball.x+=ball.vx*step;
+ ball.y+=ball.vy*step;
+ ball.z+=ball.vz*step;
+ ball.vz-=.006*step;
+
+ if(ball.z<=0){
+  ball.z=0;
+  ball.vz=Math.abs(ball.vz)*.75;
+  sound("bounce");
+ }
+
+ if(Math.abs(ball.x)>1.15){
+  point(ball.vy<0?"guest":"host");
+  return;
+ }
+
+ if(Math.abs(ball.y)>1.12){
+  point(ball.y>0?"guest":"host");
+  return;
+ }
+
+ // Ağ bölgesi: top çok alçaksa çarpar.
+ if(Math.abs(ball.y)<.035 && ball.z<.08){
+  point(ball.y>0?"guest":"host");
+ }
+}
+
+function botUpdate(dt){
+ botTimer+=dt;
+ const target=ball.active?ball.x:0;
+ opponent+=(target-opponent)*Math.min(1,dt*.004);
+
+ if(ball.y<-.7 && ball.y>-.9 &&
+    Math.abs(ball.x-opponent)<.23){
+  if(Math.random()<.08){
+   ball.vy=Math.abs(ball.vy)*1.05;
+   ball.vx=(opponent-ball.x)*.7;
+   sound("hit");
+  }
+ }
+}
+
+function loop(now){
+ if(!running)return;
+ const dt=now-lastFrame;
+ lastFrame=now;
+
+ if(mode==="bot")botUpdate(dt);
+ physics(dt);
+
+ if(mode==="p2p" && role==="host"){
+  send({
+   type:"state",
+   ball:{...ball},
+   paddle,
+   scoreA,
+   scoreB
+  });
+ }
+ draw();
+ animation=requestAnimationFrame(loop);
+}
+
+function project(x,y,z){
+ return {
+  x:W/2+x*W*.30*(1-y*.20),
+  y:H*.50-y*H*.28-z*H*.35
+ };
+}
+
+function draw(){
+ if(!ctx || !W)return;
+ ctx.clearRect(0,0,W,H);
+
+ // Arka plan
+ const bg=ctx.createLinearGradient(0,0,0,H);
+ bg.addColorStop(0,"#102e49");
+ bg.addColorStop(1,"#061222");
+ ctx.fillStyle=bg;
+ ctx.fillRect(0,0,W,H);
+
+ const a=project(-1,-1,0);
+ const b=project(1,-1,0);
+ const c=project(1,1,0);
+ const d=project(-1,1,0);
+
+ // Masa
+ ctx.fillStyle="#087d91";
+ ctx.beginPath();
+ ctx.moveTo(a.x,a.y);
+ ctx.lineTo(b.x,b.y);
+ ctx.lineTo(c.x,c.y);
+ ctx.lineTo(d.x,d.y);
+ ctx.closePath();
+ ctx.fill();
+
+ ctx.strokeStyle="white";
+ ctx.lineWidth=3;
+ ctx.stroke();
+
+ // Masa çizgileri
+ ctx.beginPath();
+ ctx.moveTo(project(0,-1,0).x,project(0,-1,0).y);
+ ctx.lineTo(project(0,1,0).x,project(0,1,0).y);
+ ctx.stroke();
+
+ // File
+ const n1=project(-1,0,0);
+ const n2=project(1,0,0);
+ ctx.strokeStyle="#e5edf4";
+ ctx.lineWidth=5;
+ ctx.beginPath();
+ ctx.moveTo(n1.x,n1.y);
+ ctx.lineTo(n2.x,n2.y);
+ ctx.stroke();
+
+ // Rakip silüeti
+ const opp=project(opponent,-1.25,0);
+ ctx.fillStyle="#d4e2ed";
+ ctx.beginPath();
+ ctx.arc(opp.x,H*.10,Math.max(10,W*.018),0,Math.PI*2);
+ ctx.fill();
+ ctx.fillRect(opp.x-8,H*.13,16,H*.15);
+
+ // Rakip raketi
+ ctx.strokeStyle="#f6c66a";
+ ctx.lineWidth=5;
+ ctx.beginPath();
+ ctx.moveTo(opp.x,H*.22);
+ ctx.lineTo(opp.x+opponent*15,H*.34);
+ ctx.stroke();
+
+ // Oyuncu raketi
+ const p=project(paddle,1.15,0);
+ ctx.fillStyle="#ffbd59";
+ ctx.beginPath();
+ ctx.ellipse(p.x,p.y,Math.max(15,W*.035),9,0,0,Math.PI*2);
+ ctx.fill();
+
+ // Top gölgesi
+ const shadow=project(ball.x,ball.y,0);
+ ctx.fillStyle="rgba(0,0,0,.35)";
+ ctx.beginPath();
+ ctx.ellipse(shadow.x,shadow.y,Math.max(6,W*.012),5,0,0,Math.PI*2);
+ ctx.fill();
+
+ // Top
+ const bp=project(ball.x,ball.y,ball.z);
+ ctx.fillStyle="#ffed75";
+ ctx.beginPath();
+ ctx.arc(bp.x,bp.y,Math.max(5,W*.011),0,Math.PI*2);
+ ctx.fill();
+ ctx.strokeStyle="#fff";
+ ctx.lineWidth=1;
+ ctx.stroke();
+}
+
+// Sentetik sesler
+function sound(type){
+ try{
+  soundCtx ||=new (window.AudioContext||window.webkitAudioContext)();
+  if(soundCtx.state==="suspended")soundCtx.resume();
+  const osc=soundCtx.createOscillator();
+  const gain=soundCtx.createGain();
+  osc.connect(gain);gain.connect(soundCtx.destination);
+  const t=soundCtx.currentTime;
+  const f={hit:440,bounce:180,miss:100,point:660}[type]||300;
+  osc.frequency.setValueAtTime(f,t);
+  osc.frequency.exponentialRampToValueAtTime(f*.55,t+.12);
+  gain.gain.setValueAtTime(.12,t);
+  gain.gain.exponentialRampToValueAtTime(.001,t+.15);
+  osc.start(t);osc.stop(t+.16);
+ }catch(e){}
+}
+
+// WebRTC: Manuel sinyalleşme
+async function createRoom(){
+ mode="p2p";role="host";
+ pc=new RTCPeerConnection({iceServers:[]});
+ dc=pc.createDataChannel("pingpong",{ordered:true});
+ setupChannel();
+ const offer=await pc.createOffer();
+ await pc.setLocalDescription(offer);
+ await waitIce();
+ document.getElementById("offerOut").value=
+ JSON.stringify(pc.localDescription);
+ document.getElementById("connection").textContent=
+ "Oda teklifi hazır. Diğer oyuncuyla paylaş.";
+}
+
+async function joinRoom(){
+ mode="p2p";role="guest";
+ try{
+  pc=new RTCPeerConnection({iceServers:[]});
+  pc.ondatachannel=e=>{
+   dc=e.channel;
+   setupChannel();
+  };
+  const offer=JSON.parse(document.getElementById("offerIn").value);
+  await pc.setRemoteDescription(offer);
+  const answer=await pc.createAnswer();
+  await pc.setLocalDescription(answer);
+  await waitIce();
+  document.getElementById("answerOut").value=
+  JSON.stringify(pc.localDescription);
+  document.getElementById("connection").textContent=
+  "Yanıt hazır. Oda kurana gönder.";
+ }catch(e){
+  updateStatus("Bağlantı hatası: "+e.message);
+ }
+}
+
+async function setOffer(){
+ try{
+  const answer=JSON.parse(document.getElementById("offerIn").value);
+  await pc.setRemoteDescription(answer);
+ }catch(e){
+  updateStatus("Yanıt uygulanamadı: "+e.message);
+ }
+}
+
+function waitIce(){
+ return new Promise(resolve=>{
+  if(pc.iceGatheringState==="complete")return resolve();
+  const timeout=setTimeout(resolve,12000);
+  pc.onicegatheringstatechange=()=>{
+   if(pc.iceGatheringState==="complete"){
+    clearTimeout(timeout);resolve();
+   }
+  };
+ });
+}
+
+function setupChannel(){
+ dc.onopen=()=>{
+  connected=true;
+  document.getElementById("connection").textContent=
+  "🔒 Şifreli P2P bağlantısı kuruldu";
+  showGame();
+  if(role==="host"){
+   resetGame();
+  }else{
+   running=true;
+   lastFrame=performance.now();
+   cancelAnimationFrame(animation);
+   animation=requestAnimationFrame(loop);
+  }
+  requestSensors();
+ };
+ dc.onmessage=e=>{
+  try{receive(JSON.parse(e.data));}catch(err){}
+ };
+ dc.onclose=()=>{
+  connected=false;
+  document.getElementById("connection").textContent=
+  "Bağlantı kesildi";
+ };
+}
+
+function copyText(id){
+ const el=document.getElementById(id);
+ el.select();
+ navigator.clipboard?.writeText(el.value);
+}
+
+function replay(){
+ if(mode==="bot"){
+  resetGame();
+ }else if(connected){
+  send({type:"restart"});
+  if(role==="host")resetGame();
+ }
+}
+
+if("serviceWorker" in navigator){
+ window.addEventListener("load",()=>{
+  navigator.serviceWorker.register("./sw.js").catch(console.error);
+ });
+}
+</script>
+</body>
+</html>

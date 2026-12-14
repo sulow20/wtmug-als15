@@ -1,0 +1,19 @@
+{
+  "name": "Motion Ping Pong",
+  "short_name": "Ping Pong",
+  "description": "Sensör kontrollü P2P masa tenisi oyunu",
+  "start_url": "./index.html",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "landscape",
+  "background_color": "#071426",
+  "theme_color": "#071426",
+  "icons": [
+    {
+      "src": "./icons/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}
